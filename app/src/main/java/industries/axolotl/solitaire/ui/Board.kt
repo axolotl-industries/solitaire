@@ -125,8 +125,9 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
                         val h = hit(pt)
                         if (h != null) {
                             vm.tap(h.pile, h.index)
-                        } else if (stockSlot != null && currentLayout.cardRect(stockSlot).contains(pt)) {
-                            vm.deal()
+                        } else {
+                            val st = currentLayout.slots[PileId(PileType.STOCK)]
+                            if (st != null && currentLayout.cardRect(st).contains(pt)) vm.deal()
                         }
                     }
                 }
@@ -223,14 +224,29 @@ private fun DrawScope.drawSlot(
     val line = Color.White.copy(alpha = 0.28f)
     drawRoundRect(Color.Black.copy(alpha = 0.10f), at, size, CornerRadius(corner))
     drawRoundRect(line, at, size, CornerRadius(corner), style = Stroke(width = max(1f, layout.cardW * 0.012f)))
-    val label = when {
-        id.type == PileType.FOUNDATION && layout.kind != GameKind.SPIDER -> "A"
-        id.type == PileType.STOCK && layout.kind == GameKind.KLONDIKE && wasteHasCards -> "\u21BB"
-        else -> null
-    } ?: return
-    val style = TextStyle(color = Color.White.copy(alpha = 0.35f), fontSize = (layout.cardW * 0.42f / density / fontScale).sp)
-    val m = tm.measure(label, style)
-    drawText(m, topLeft = Offset(at.x + (size.width - m.size.width) / 2, at.y + (size.height - m.size.height) / 2))
+    if (id.type == PileType.STOCK && layout.kind == GameKind.KLONDIKE && wasteHasCards) {
+        // Recycle arrow: tap to turn the waste back over.
+        val c = Offset(at.x + size.width / 2, at.y + size.height / 2)
+        val r = size.width * 0.22f
+        val sw = size.width * 0.06f
+        val col = Color.White.copy(alpha = 0.45f)
+        drawArc(col, startAngle = -60f, sweepAngle = 300f, useCenter = false,
+            topLeft = Offset(c.x - r, c.y - r), size = Size(2 * r, 2 * r), style = Stroke(width = sw))
+        val tip = Offset(c.x + r * 0.5f, c.y - r * 0.866f)
+        val head = androidx.compose.ui.graphics.Path().apply {
+            moveTo(tip.x + sw * 1.6f, tip.y - sw * 0.2f)
+            lineTo(tip.x - sw * 0.9f, tip.y - sw * 1.7f)
+            lineTo(tip.x - sw * 0.4f, tip.y + sw * 1.5f)
+            close()
+        }
+        drawPath(head, col)
+        return
+    }
+    if (id.type == PileType.FOUNDATION && layout.kind != GameKind.SPIDER) {
+        val style = TextStyle(color = Color.White.copy(alpha = 0.35f), fontSize = (layout.cardW * 0.42f / density / fontScale).sp)
+        val m = tm.measure("A", style)
+        drawText(m, topLeft = Offset(at.x + (size.width - m.size.width) / 2, at.y + (size.height - m.size.height) / 2))
+    }
 }
 
 @Composable
