@@ -130,7 +130,8 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
                         val pr = currentPlay.rules as? PyramidRules
                         if (h != null && pr != null && h.pile.type != PileType.STOCK) {
                             val st = currentPlay.state
-                            val card = pr.free(st, h.pile)
+                            // Only the top card of the waste is in play, even when draw 2 or 3 fans out more.
+                            val card = if (h.index == st[h.pile].size - 1) pr.free(st, h.pile) else null
                             val sel = selected
                             when {
                                 card == null -> selected = null
