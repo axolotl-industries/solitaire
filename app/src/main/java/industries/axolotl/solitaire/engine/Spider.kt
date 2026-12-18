@@ -61,6 +61,7 @@ class SpiderRules(val suits: Int) : Rules {
             t = collect(t, action.to)
             t
         }
+        is Action.Pair -> s
         Action.Deal -> {
             var t = s
             for (id in tableau) {

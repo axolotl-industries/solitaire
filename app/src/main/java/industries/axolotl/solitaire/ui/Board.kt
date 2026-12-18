@@ -54,6 +54,7 @@ import industries.axolotl.solitaire.engine.GameKind
 import industries.axolotl.solitaire.engine.KlondikeRules
 import industries.axolotl.solitaire.engine.PileId
 import industries.axolotl.solitaire.engine.PileType
+import industries.axolotl.solitaire.engine.PyramidRules
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.max
@@ -71,7 +72,7 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
         val deck = deckById(settings.deck)
         val back = backById(settings.back)
         val kind = play.rules.kind
-        val drawCount = (play.rules as? KlondikeRules)?.drawCount ?: 1
+        val drawCount = (play.rules as? KlondikeRules)?.drawCount ?: (play.rules as? PyramidRules)?.drawCount ?: 1
 
         val layout = remember(kind, wPx, hPx, deck.fan, drawCount) {
             BoardLayout.compute(kind, wPx, hPx, deck.fan, drawCount)
@@ -83,6 +84,9 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
         val placed = remember(play.state, layout) { layout.place(play.state, drawCount) }
         val animateDeal = remember(vm.dealId) { vm.consumeDealAnimation() }
         var drag by remember { mutableStateOf<Drag?>(null) }
+        // Pyramid: the first card of a pair the player has tapped.
+        var selected by remember { mutableStateOf<PileId?>(null) }
+        LaunchedEffect(play.state) { selected = null }
 
         val currentPlaced by rememberUpdatedState(placed)
         val currentPlay by rememberUpdatedState(play)
@@ -123,7 +127,19 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
                 .pointerInput(Unit) {
                     detectTapGestures { pt ->
                         val h = hit(pt)
-                        if (h != null) {
+                        val pr = currentPlay.rules as? PyramidRules
+                        if (h != null && pr != null && h.pile.type != PileType.STOCK) {
+                            val st = currentPlay.state
+                            val card = pr.free(st, h.pile)
+                            val sel = selected
+                            when {
+                                card == null -> selected = null
+                                card.rank == 13 -> { selected = null; vm.pair(h.pile, null) }
+                                sel != null && sel != h.pile && pr.canPair(st, sel, h.pile) -> { selected = null; vm.pair(sel, h.pile) }
+                                sel == h.pile -> selected = null
+                                else -> selected = h.pile
+                            }
+                        } else if (h != null) {
                             vm.tap(h.pile, h.index)
                         } else {
                             val st = currentLayout.slots[PileId(PileType.STOCK)]
@@ -154,7 +170,12 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
                                 val to = dropTarget(d)
                                 drag = null
                                 if (to != null) {
-                                    vm.move(Action.Move(d.pile, currentPlay.state[d.pile].size - d.index, to))
+                                    if (currentPlay.rules is PyramidRules) {
+                                        selected = null
+                                        vm.pair(d.pile, to)
+                                    } else {
+                                        vm.move(Action.Move(d.pile, currentPlay.state[d.pile].size - d.index, to))
+                                    }
                                 }
                             }
                         },
@@ -163,10 +184,11 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
                 },
         ) {
             // Empty pile outlines.
+            val canRecycle = play.state[PileId(PileType.STOCK)].isEmpty() && play.rules.canDeal(play.state)
             Canvas(Modifier.fillMaxSize()) {
                 for (id in layout.outlineSlots()) {
                     val at = layout.slots[id] ?: continue
-                    drawSlot(id, at, layout, cornerPx, play.state[PileId(PileType.WASTE)].isNotEmpty(), textMeasurer)
+                    drawSlot(id, at, layout, cornerPx, canRecycle, textMeasurer)
                 }
             }
 
@@ -187,12 +209,14 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
                         cornerPx = cornerPx,
                         entryFrom = if (!animateDeal || p.pile.type == PileType.STOCK) null else dealOrigin,
                         entryDelayMs = dealDelay(p, kind),
+                        highlight = selected == p.pile && p.index == play.state[p.pile].size - 1,
                     )
                 }
             }
 
             if (vm.celebrating && play.won) {
-                WinCascade(
+                WinAnimation(
+                    style = vm.winAnimation,
                     vm = vm,
                     layout = layout,
                     boardSize = IntSize(wPx.toInt(), hPx.toInt()),
@@ -205,8 +229,9 @@ fun Board(vm: GameViewModel, modifier: Modifier = Modifier, onCascadeDone: () ->
 
 private fun dealDelay(p: Placed, kind: GameKind): Int {
     // Deal row by row across the columns, like dealing by hand.
-    val cols = when (kind) { GameKind.FREECELL -> 8; GameKind.KLONDIKE -> 7; GameKind.SPIDER -> 10 }
+    val cols = when (kind) { GameKind.FREECELL -> 8; GameKind.KLONDIKE -> 7; GameKind.SPIDER -> 10; GameKind.PYRAMID -> 1 }
     return when (p.pile.type) {
+        PileType.PYRAMID -> p.pile.index * 22
         PileType.TABLEAU -> (p.index * cols + p.pile.index) * if (kind == GameKind.SPIDER) 9 else 16
         else -> 0
     }
@@ -217,14 +242,14 @@ private fun DrawScope.drawSlot(
     at: Offset,
     layout: BoardLayout,
     corner: Float,
-    wasteHasCards: Boolean,
+    canRecycle: Boolean,
     tm: androidx.compose.ui.text.TextMeasurer,
 ) {
     val size = Size(layout.cardW, layout.cardH)
     val line = Color.White.copy(alpha = 0.28f)
     drawRoundRect(Color.Black.copy(alpha = 0.10f), at, size, CornerRadius(corner))
     drawRoundRect(line, at, size, CornerRadius(corner), style = Stroke(width = max(1f, layout.cardW * 0.012f)))
-    if (id.type == PileType.STOCK && layout.kind == GameKind.KLONDIKE && wasteHasCards) {
+    if (id.type == PileType.STOCK && canRecycle) {
         // Recycle arrow: tap to turn the waste back over.
         val c = Offset(at.x + size.width / 2, at.y + size.height / 2)
         val r = size.width * 0.22f
@@ -242,7 +267,7 @@ private fun DrawScope.drawSlot(
         drawPath(head, col)
         return
     }
-    if (id.type == PileType.FOUNDATION && layout.kind != GameKind.SPIDER) {
+    if (id.type == PileType.FOUNDATION && layout.kind != GameKind.SPIDER && layout.kind != GameKind.PYRAMID) {
         val style = TextStyle(color = Color.White.copy(alpha = 0.35f), fontSize = (layout.cardW * 0.42f / density / fontScale).sp)
         val m = tm.measure("A", style)
         drawText(m, topLeft = Offset(at.x + (size.width - m.size.width) / 2, at.y + (size.height - m.size.height) / 2))
@@ -263,6 +288,7 @@ private fun CardSprite(
     cornerPx: Float,
     entryFrom: IntOffset?,
     entryDelayMs: Int,
+    highlight: Boolean = false,
 ) {
     val pos = remember { Animatable(entryFrom ?: target, IntOffset.VectorConverter) }
     var entered by remember { mutableStateOf(entryFrom == null) }
@@ -310,75 +336,13 @@ private fun CardSprite(
                 } else {
                     drawRoundRect(if (showFront) Color.White else Color(0xFF1D4F9C), cornerRadius = CornerRadius(cornerPx))
                 }
+                if (highlight) {
+                    drawRoundRect(Color(0x55F2C66D), cornerRadius = CornerRadius(cornerPx))
+                    drawRoundRect(
+                        Color(0xFFF2C66D), cornerRadius = CornerRadius(cornerPx),
+                        style = Stroke(width = size.width * 0.045f),
+                    )
+                }
             },
     )
-}
-
-/**
- * The Windows win: cards leap off the foundations one by one and bounce away, leaving trails.
- * Tap anywhere to skip.
- */
-@Composable
-private fun WinCascade(vm: GameViewModel, layout: BoardLayout, boardSize: IntSize, onDone: () -> Unit) {
-    if (boardSize.width <= 0 || boardSize.height <= 0) return
-    val trail = remember(boardSize) { ImageBitmap(boardSize.width, boardSize.height) }
-    val canvas = remember(trail) { androidx.compose.ui.graphics.Canvas(trail) }
-    var frame by remember { mutableStateOf(0) }
-    var done by remember { mutableStateOf(false) }
-    val currentOnDone by rememberUpdatedState(onDone)
-    val density = LocalDensity.current
-
-    LaunchedEffect(trail) {
-        val st = vm.play.state
-        val piles = st.ids(PileType.FOUNDATION).map { st[it].toMutableList() to (layout.slots[it] ?: Offset.Zero) }
-        val order = mutableListOf<Pair<Card, Offset>>()
-        while (piles.any { it.first.isNotEmpty() }) {
-            for ((cards, at) in piles) if (cards.isNotEmpty()) order += cards.removeAt(cards.size - 1) to at
-        }
-        val g = with(density) { 0.55.dp.toPx() }
-        val paint = androidx.compose.ui.graphics.Paint()
-        val rnd = kotlin.random.Random(vm.play.gameNumber)
-        val w = layout.cardW
-        val h = layout.cardH
-        for ((card, start) in order) {
-            if (done) break
-            val img = vm.art.images[card.code] ?: continue
-            var x = start.x
-            var y = start.y
-            var vx = with(density) { (rnd.nextFloat() * 4f + 2f).dp.toPx() } * if (rnd.nextBoolean()) 1 else -1
-            var vy = with(density) { (-rnd.nextFloat() * 6f).dp.toPx() }
-            val dst = IntSize(w.toInt(), h.toInt())
-            while (!done && x > -w && x < boardSize.width) {
-                androidx.compose.runtime.withFrameNanos { }
-                repeat(2) {
-                    vy += g
-                    x += vx
-                    y += vy
-                    if (y + h > boardSize.height) {
-                        y = boardSize.height - h
-                        vy = -vy * 0.72f
-                    }
-                    canvas.drawImageRect(img, IntOffset.Zero, IntSize(img.width, img.height), IntOffset(x.toInt(), y.toInt()), dst, paint)
-                }
-                frame++
-            }
-        }
-        done = true
-        currentOnDone()
-    }
-
-    Canvas(
-        Modifier
-            .fillMaxSize()
-            .zIndex(2_000_000f)
-            .pointerInput(Unit) {
-                detectTapGestures {
-                    if (!done) {
-                        done = true
-                    }
-                }
-            },
-    ) {
-        if (frame >= 0) drawImage(trail)
-    }
 }

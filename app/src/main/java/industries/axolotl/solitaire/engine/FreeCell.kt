@@ -5,6 +5,9 @@ object FreeCellRules : Rules {
     override val variantKey = "freecell"
     override val variantName = "FreeCell"
 
+    /** The only Windows deals from 1 to 1,000,000 that cannot be won. */
+    val UNWINNABLE = setOf(11982L, 146692L, 186216L, 455889L, 495505L, 512118L, 517776L, 781948L)
+
     private val cells = (0 until 4).map { PileId(PileType.CELL, it) }
     private val foundations = (0 until 4).map { PileId(PileType.FOUNDATION, it) }
     private val tableau = (0 until 8).map { PileId(PileType.TABLEAU, it) }
@@ -82,7 +85,7 @@ object FreeCellRules : Rules {
 
     override fun apply(s: GameState, action: Action): GameState = when (action) {
         is Action.Move -> moveCards(s, action)
-        Action.Deal -> s
+        Action.Deal, is Action.Pair -> s
     }
 
     override fun nextAutoMove(s: GameState, aggressive: Boolean): Action.Move? {

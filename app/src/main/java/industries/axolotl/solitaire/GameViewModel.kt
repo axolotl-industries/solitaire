@@ -12,7 +12,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import industries.axolotl.solitaire.cards.CardArt
 import industries.axolotl.solitaire.engine.Action
+import industries.axolotl.solitaire.engine.FreeCellRules
 import industries.axolotl.solitaire.engine.GameKind
+import industries.axolotl.solitaire.engine.Outlook
+import industries.axolotl.solitaire.engine.PyramidRules
+import industries.axolotl.solitaire.engine.outlook
 import industries.axolotl.solitaire.engine.GameState
 import industries.axolotl.solitaire.engine.KlondikeRules
 import industries.axolotl.solitaire.engine.PileId
@@ -20,8 +24,10 @@ import industries.axolotl.solitaire.engine.Play
 import industries.axolotl.solitaire.engine.Rules
 import industries.axolotl.solitaire.engine.SpiderRules
 import industries.axolotl.solitaire.engine.rulesFor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.random.Random
@@ -33,8 +39,10 @@ data class Settings(
     val felt: String = "baize",
     val klondikeDraw: Int = 3,
     val spiderSuits: Int = 1,
+    val pyramidDraw: Int = 1,
     val autoplay: Boolean = true,
     val showStatus: Boolean = true,
+    val winAnimation: String = "random",
 )
 
 data class Stats(
@@ -49,6 +57,9 @@ data class Stats(
 
 class GameViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("solitaire", Context.MODE_PRIVATE)
+
+    // Must exist before the first deal below.
+    private val dealLists = HashMap<String, LongArray>()
 
     val art = CardArt(app.assets)
 
@@ -65,7 +76,12 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
     var elapsedMs by mutableLongStateOf(prefs.getLong("elapsed.${settings.game}", 0L))
         private set
 
-    var stuck by mutableStateOf(false)
+    /** Whether the game can still be won from here, worked out in the background after each move. */
+    var outlook by mutableStateOf(Outlook.OPEN)
+        private set
+
+    /** The win animation for the current win, picked when the game is won. */
+    var winAnimation by mutableStateOf("classic")
         private set
 
     /** True from the moment a game is won until the player starts another. */
@@ -128,6 +144,9 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
         return act(m)
     }
 
+    /** Pyramid: discard [a] with [b], or a king on its own. */
+    fun pair(a: PileId, b: PileId?): Boolean = act(Action.Pair(a, b))
+
     private fun act(a: Action): Boolean {
         if (play.won) return false
         finishAutoplay()
@@ -143,7 +162,7 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
 
     fun undo() {
         finishAutoplay()
-        play.undone()?.let { play = it; stuck = false }
+        play.undone()?.let { play = it; checkOutlook() }
     }
 
     fun redo() {
@@ -176,6 +195,7 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
     private fun afterChange() {
         if (play.won && !celebrating) {
             tickClock()
+            winAnimation = settings.winAnimation.takeIf { it != "random" } ?: WIN_ANIMATIONS.random()
             celebrating = true
             updateStats {
                 val streak = it.streak + 1
@@ -188,14 +208,28 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
             }
             save()
         }
-        stuck = !play.won && play.rules.isStuck(play.state)
+        checkOutlook()
+    }
+
+    private var outlookJob: Job? = null
+
+    private fun checkOutlook() {
+        outlookJob?.cancel()
+        outlook = Outlook.OPEN
+        val p = play
+        if (p.won) return
+        outlookJob = viewModelScope.launch {
+            val o = withContext(Dispatchers.Default) { outlook(p.rules, p.state) }
+            if (play === p) outlook = o
+        }
     }
 
     // ------------------------------------------------------------------ games
 
     fun newGame(number: Long? = null) {
         abandon()
-        start(Play.new(currentRules(settings.game), number ?: randomNumber()))
+        val rules = currentRules(settings.game)
+        start(Play.new(rules, number ?: randomNumber(rules)))
     }
 
     fun restart() {
@@ -213,9 +247,9 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
         elapsedMs = prefs.getLong("elapsed.$kind", 0L)
         counted = prefs.getBoolean("counted.$kind", false)
         celebrating = play.won
-        stuck = false
+        outlook = Outlook.OPEN
         dealId++
-        if (!play.started) runAutoplay()
+        if (!play.started) runAutoplay() else checkOutlook()
     }
 
     private fun abandon() {
@@ -228,15 +262,46 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
         elapsedMs = 0
         counted = false
         celebrating = false
-        stuck = false
+        outlook = Outlook.OPEN
         dealId++
         save()
         runAutoplay()
     }
 
-    private fun randomNumber(): Long = Random.nextLong(1, 1_000_001)
+    /** Deal numbers checked by the solver to be winnable for a variant (empty if none shipped). */
+    fun winnableDeals(variantKey: String): LongArray = dealLists.getOrPut(variantKey) {
+        runCatching {
+            getApplication<Application>().assets.open("deals/$variantKey.txt").bufferedReader().useLines { lines ->
+                lines.mapNotNull { it.trim().toLongOrNull() }.toList().toLongArray()
+            }
+        }.getOrDefault(LongArray(0))
+    }
 
-    private fun currentRules(kind: GameKind): Rules = rulesFor(kind, settings.klondikeDraw, settings.spiderSuits)
+    /** Is this deal known to be winnable? Null when we cannot say. */
+    fun isWinnable(rules: Rules, number: Long): Boolean? = when (rules.kind) {
+        GameKind.FREECELL -> number !in FreeCellRules.UNWINNABLE
+        else -> {
+            val list = winnableDeals(rules.variantKey)
+            if (list.isEmpty()) null else if (java.util.Arrays.binarySearch(list, number) >= 0) true else null
+        }
+    }
+
+    /** A random deal that is known to be winnable. */
+    private fun randomNumber(rules: Rules): Long {
+        if (rules.kind == GameKind.FREECELL) {
+            while (true) {
+                val n = Random.nextLong(1, 1_000_001)
+                if (n !in FreeCellRules.UNWINNABLE) return n
+            }
+        }
+        val list = winnableDeals(rules.variantKey)
+        return if (list.isNotEmpty()) list[Random.nextInt(list.size)] else Random.nextLong(1, 1_000_001)
+    }
+
+    fun rulesForCurrentSettings(): Rules = currentRules(settings.game)
+
+    private fun currentRules(kind: GameKind): Rules =
+        rulesFor(kind, settings.klondikeDraw, settings.spiderSuits, settings.pyramidDraw)
 
     fun updateSettings(s: Settings) {
         val old = settings
@@ -295,8 +360,10 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
             felt = prefs.getString("felt", d.felt)!!,
             klondikeDraw = prefs.getInt("klondikeDraw", d.klondikeDraw),
             spiderSuits = prefs.getInt("spiderSuits", d.spiderSuits),
+            pyramidDraw = prefs.getInt("pyramidDraw", d.pyramidDraw),
             autoplay = prefs.getBoolean("autoplay", d.autoplay),
             showStatus = prefs.getBoolean("showStatus", d.showStatus),
+            winAnimation = prefs.getString("winAnimation", d.winAnimation)!!,
         )
     }
 
@@ -309,8 +376,10 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
             .putString("felt", s.felt)
             .putInt("klondikeDraw", s.klondikeDraw)
             .putInt("spiderSuits", s.spiderSuits)
+            .putInt("pyramidDraw", s.pyramidDraw)
             .putBoolean("autoplay", s.autoplay)
             .putBoolean("showStatus", s.showStatus)
+            .putString("winAnimation", s.winAnimation)
             .apply()
     }
 
@@ -320,6 +389,7 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
         val variant = when (val r = p.rules) {
             is KlondikeRules -> r.drawCount
             is SpiderRules -> r.suits
+            is PyramidRules -> r.drawCount
             else -> 0
         }
         prefs.edit()
@@ -340,9 +410,10 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 val variant = prefs.getInt("save.$kind.variant", 0)
                 val rules = when (kind) {
-                    GameKind.FREECELL -> rulesFor(kind, s.klondikeDraw, s.spiderSuits)
+                    GameKind.FREECELL -> FreeCellRules
                     GameKind.KLONDIKE -> KlondikeRules(variant)
                     GameKind.SPIDER -> SpiderRules(variant)
+                    GameKind.PYRAMID -> PyramidRules(variant)
                 }
                 val undo = prefs.getString("save.$kind.undo", "")!!
                     .split('|').filter { it.isNotBlank() }.map { GameState.decode(it) }
@@ -355,7 +426,8 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
         }
-        return Play.new(rulesFor(kind, s.klondikeDraw, s.spiderSuits), randomNumber())
+        val rules = rulesFor(kind, s.klondikeDraw, s.spiderSuits, s.pyramidDraw)
+        return Play.new(rules, randomNumber(rules))
     }
 
     override fun onCleared() {
@@ -365,5 +437,6 @@ class GameViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val SAVED_UNDO = 150
+        val WIN_ANIMATIONS = listOf("classic", "fireworks", "spiral", "confetti")
     }
 }

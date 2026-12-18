@@ -54,7 +54,8 @@ class BoardLayout(
                     }
                 }
                 PileType.WASTE -> {
-                    val visible = if (drawCount == 3) min(3, cards.size) else 1
+                    val visible = min(drawCount, cards.size)
+                    wasteVisible = visible
                     cards.forEachIndexed { i, c ->
                         val k = max(0, i - (cards.size - visible))
                         out += Placed(c, id, i, base + wasteFan * k.toFloat(), z0 + i)
@@ -88,14 +89,19 @@ class BoardLayout(
         val at = slots[id] ?: return null
         return when (id.type) {
             PileType.TABLEAU -> Rect(at.x, at.y, at.x + cardW, max(tableauBottom, at.y + cardH))
-            PileType.CELL, PileType.FOUNDATION -> if (kind == GameKind.SPIDER) null else cardRect(at)
+            PileType.CELL, PileType.FOUNDATION -> if (kind == GameKind.SPIDER || kind == GameKind.PYRAMID) null else cardRect(at)
+            PileType.PYRAMID -> cardRect(at)
+            PileType.WASTE -> if (kind == GameKind.PYRAMID) cardRect(at + wasteFan * (wasteVisible - 1).coerceAtLeast(0).toFloat()) else null
             else -> null
         }
     }
 
-    /** Spider's completed piles fan out; only the slot itself is drawn as an outline. */
+    /** Visible waste cards, set by [place]; the drop zone for the waste is its top card. */
+    private var wasteVisible = 1
+
+    /** Spider's completed piles fan out and the pyramid needs no outlines. */
     fun outlineSlots(): List<PileId> = slots.keys.filter {
-        !(kind == GameKind.SPIDER && it.type == PileType.FOUNDATION && it.index > 0)
+        !(kind == GameKind.SPIDER && it.type == PileType.FOUNDATION && it.index > 0) && it.type != PileType.PYRAMID
     }
 
     companion object {
@@ -109,6 +115,7 @@ class BoardLayout(
                 GameKind.FREECELL -> listOf(freeCellTop(width, height, fan), freeCellSide(width, height, fan))
                 GameKind.KLONDIKE -> listOf(klondikeTop(width, height, fan, drawCount), klondikeSide(width, height, fan))
                 GameKind.SPIDER -> listOf(spiderTop(width, height, fan), spiderSide(width, height, fan))
+                GameKind.PYRAMID -> listOf(pyramidTop(width, height, fan, drawCount), pyramidSide(width, height, fan))
             }
             return candidates.maxBy { it.cardW }
         }
@@ -184,6 +191,53 @@ class BoardLayout(
             }
             return BoardLayout(
                 GameKind.KLONDIKE, w, h, slots, H - g, fan * h, DOWN * h,
+                wasteFan = Offset(0f, fan * h), stockFan = Offset.Zero, foundationFan = Offset.Zero,
+            )
+        }
+
+        /** Pyramid rows overlap so each covered card's index stays visible. */
+        private fun pyramidStep(fan: Float) = maxOf(fan, 0.42f)
+
+        private fun pyramidSlots(x0: Float, y0: Float, w: Float, h: Float, g: Float, step: Float): Map<PileId, Offset> = buildMap {
+            for (i in 0 until 28) {
+                val (r, c) = industries.axolotl.solitaire.engine.PyramidRules.rowCol(i)
+                val x = x0 + (6 - r) * (w + g) / 2 + c * (w + g)
+                put(PileId(PileType.PYRAMID, i), Offset(x, y0 + r * step * h))
+            }
+        }
+
+        private fun pyramidTop(W: Float, H: Float, fan: Float, drawCount: Int): BoardLayout {
+            val st = pyramidStep(fan)
+            val (w, h) = size(W / (7 + 8 * GAP), H / (GAP + CARD_ASPECT * (1 + 6 * st) + ROW_GAP + CARD_ASPECT + GAP))
+            val g = w * GAP
+            val x0 = (W - (7 * w + 6 * g)) / 2
+            val by = g + h * (1 + 6 * st) + ROW_GAP * w
+            val slots = pyramidSlots(x0, g, w, h, g, st).toMutableMap()
+            slots[PileId(PileType.STOCK)] = Offset(x0, by)
+            slots[PileId(PileType.WASTE)] = Offset(x0 + w + g, by)
+            slots[PileId(PileType.FOUNDATION)] = Offset(x0 + 6 * (w + g), by)
+            return BoardLayout(
+                GameKind.PYRAMID, w, h, slots, H - g, fan * h, DOWN * h,
+                wasteFan = Offset(0.30f * w, 0f), stockFan = Offset.Zero, foundationFan = Offset.Zero,
+            )
+        }
+
+        private fun pyramidSide(W: Float, H: Float, fan: Float): BoardLayout {
+            val st = pyramidStep(fan)
+            val (w, h) = size(
+                W / (9 + 2 * SIDE_SEP + 8 * GAP),
+                H / max(2 * GAP + CARD_ASPECT * (1 + 6 * st), 3 * GAP + CARD_ASPECT * (2 + 2 * fan)),
+            )
+            val g = w * GAP
+            val x0 = (W - (9 * w + 2 * SIDE_SEP * w + 6 * g)) / 2
+            val px = x0 + w + SIDE_SEP * w
+            val fx = px + 7 * w + 6 * g + SIDE_SEP * w
+            val slots = pyramidSlots(px, g, w, h, g, st).toMutableMap()
+            slots[PileId(PileType.STOCK)] = Offset(x0, g)
+            slots[PileId(PileType.WASTE)] = Offset(x0, g + h + g)
+            slots[PileId(PileType.FOUNDATION)] = Offset(fx, g)
+            return BoardLayout(
+                GameKind.PYRAMID, w, h, slots, H - g, fan * h, DOWN * h,
                 wasteFan = Offset(0f, fan * h), stockFan = Offset.Zero, foundationFan = Offset.Zero,
             )
         }

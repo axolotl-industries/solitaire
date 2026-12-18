@@ -2,7 +2,7 @@ package industries.axolotl.solitaire.engine
 
 class KlondikeRules(val drawCount: Int) : Rules {
     init {
-        require(drawCount == 1 || drawCount == 3)
+        require(drawCount in 1..3)
     }
 
     override val kind = GameKind.KLONDIKE
@@ -65,6 +65,7 @@ class KlondikeRules(val drawCount: Int) : Rules {
             val moved = moveCards(s, action)
             if (action.from.type == PileType.TABLEAU) flipTop(moved, action.from) else moved
         }
+        is Action.Pair -> s
         Action.Deal -> {
             val st = s[stock]
             if (st.isNotEmpty()) {

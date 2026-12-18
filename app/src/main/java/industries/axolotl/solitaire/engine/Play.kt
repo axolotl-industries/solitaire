@@ -18,14 +18,7 @@ data class Play(
     val canRedo: Boolean get() = redo.isNotEmpty()
     val started: Boolean get() = moves > 0
 
-    fun isLegal(action: Action): Boolean = when (action) {
-        is Action.Move -> {
-            val p = state[action.from]
-            val index = p.size - action.count
-            rules.canPick(state, action.from, index) && rules.canDrop(state, action.from, action.count, action.to)
-        }
-        Action.Deal -> rules.canDeal(state)
-    }
+    fun isLegal(action: Action): Boolean = rules.isLegal(state, action)
 
     /** Perform a player action, or return null if it is not legal. */
     fun perform(action: Action): Play? {

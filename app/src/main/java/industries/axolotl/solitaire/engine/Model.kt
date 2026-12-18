@@ -27,14 +27,14 @@ data class Card(val id: Int, val suit: Suit, val rank: Int, val faceUp: Boolean 
     }
 }
 
-enum class PileType { STOCK, WASTE, FOUNDATION, CELL, TABLEAU }
+enum class PileType { STOCK, WASTE, FOUNDATION, CELL, TABLEAU, PYRAMID }
 
 data class PileId(val type: PileType, val index: Int = 0) {
     override fun toString(): String = "${type.name.lowercase()}$index"
 }
 
 /** Immutable snapshot of a game. Each pile is listed bottom first, so the last card is the top. */
-data class GameState(val piles: Map<PileId, List<Card>>) {
+data class GameState(val piles: Map<PileId, List<Card>>, val redeals: Int = 0) {
     operator fun get(id: PileId): List<Card> = piles[id] ?: emptyList()
 
     fun top(id: PileId): Card? = this[id].lastOrNull()
@@ -44,7 +44,7 @@ data class GameState(val piles: Map<PileId, List<Card>>) {
     fun with(vararg changes: Pair<PileId, List<Card>>): GameState {
         val m = piles.toMutableMap()
         for ((k, v) in changes) m[k] = v
-        return GameState(m)
+        return GameState(m, redeals)
     }
 
     /** Highest rank of [suit] on the foundations, or 0 if none is home yet. */
@@ -53,7 +53,24 @@ data class GameState(val piles: Map<PileId, List<Card>>) {
             this[id].lastOrNull()?.takeIf { it.suit == suit }?.rank ?: 0
         } ?: 0
 
-    fun encode(): String = piles.entries
+    /** Number of cards sent off the table so far. */
+    fun homeCount(): Int = ids(PileType.FOUNDATION).sumOf { this[it].size }
+
+    /**
+     * A key that is equal for positions that play identically: which free cell or foundation slot
+     * holds a card does not matter.
+     */
+    fun canonicalKey(): String {
+        val sb = StringBuilder()
+        for (type in PileType.entries) {
+            val ps = ids(type).map { id -> this[id].joinToString(",") { "${it.id}${if (it.faceUp) 'u' else 'd'}" } }
+            val ordered = if (type == PileType.CELL || type == PileType.FOUNDATION) ps.sorted() else ps
+            sb.append(type.ordinal).append(':').append(ordered.joinToString("/")).append(';')
+        }
+        return sb.append('R').append(redeals).toString()
+    }
+
+    fun encode(): String = "R=$redeals;" + piles.entries
         .sortedWith(compareBy({ it.key.type.ordinal }, { it.key.index }))
         .joinToString(";") { (id, cards) ->
             id.type.name + ":" + id.index + "=" +
@@ -62,7 +79,11 @@ data class GameState(val piles: Map<PileId, List<Card>>) {
 
     companion object {
         fun decode(s: String): GameState {
-            val piles = s.split(';').filter { it.isNotBlank() }.associate { entry ->
+            var redeals = 0
+            val entries = s.split(';').filter { it.isNotBlank() }.filter { e ->
+                if (e.startsWith("R=")) { redeals = e.substring(2).toInt(); false } else true
+            }
+            val piles = entries.associate { entry ->
                 val (head, body) = entry.split('=', limit = 2)
                 val (type, idx) = head.split(':')
                 val cards = if (body.isEmpty()) emptyList() else body.split(',').map { c ->
@@ -71,7 +92,7 @@ data class GameState(val piles: Map<PileId, List<Card>>) {
                 }
                 PileId(PileType.valueOf(type), idx.toInt()) to cards
             }
-            return GameState(piles)
+            return GameState(piles, redeals)
         }
     }
 }
@@ -80,12 +101,16 @@ sealed interface Action {
     /** Move the top [count] cards of [from] onto [to]. */
     data class Move(val from: PileId, val count: Int, val to: PileId) : Action
 
-    /** Tap on the stock: draw (Klondike), deal a row (Spider) or recycle the waste. */
+    /** Tap on the stock: draw (Klondike, Pyramid), deal a row (Spider) or recycle the waste. */
     data object Deal : Action
+
+    /** Pyramid: discard two cards totalling 13, or a king on its own when [b] is null. */
+    data class Pair(val a: PileId, val b: PileId?) : Action
 }
 
 enum class GameKind(val title: String) {
     FREECELL("FreeCell"),
     KLONDIKE("Klondike"),
     SPIDER("Spider"),
+    PYRAMID("Pyramid"),
 }

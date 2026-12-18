@@ -30,14 +30,54 @@ interface Rules {
     fun canAutoComplete(s: GameState): Boolean = false
 
     /** The best move for a tap on the card at [index] of [pile], or null if there is nothing sensible to do. */
-    fun tapMove(s: GameState, pile: PileId, index: Int): Action.Move?
+    fun tapMove(s: GameState, pile: PileId, index: Int): Action?
 
     fun isWon(s: GameState): Boolean
 
     /** Every legal move, used to detect a stuck game. Stock deals are not included. */
-    fun legalMoves(s: GameState): List<Action.Move>
+    fun legalMoves(s: GameState): List<Action>
 
-    fun isStuck(s: GameState): Boolean = !canDeal(s) && legalMoves(s).isEmpty()
+    fun isLegal(s: GameState, action: Action): Boolean = when (action) {
+        is Action.Move -> {
+            val index = s[action.from].size - action.count
+            canPick(s, action.from, index) && canDrop(s, action.from, action.count, action.to)
+        }
+        Action.Deal -> canDeal(s)
+        is Action.Pair -> false
+    }
+
+    /** No legal move at all, not even a deal. */
+    fun noMoves(s: GameState): Boolean = !canDeal(s) && legalMoves(s).isEmpty()
+}
+
+enum class Outlook { OPEN, NO_MOVES, NO_PROGRESS }
+
+/**
+ * Whether the game can still go anywhere. Explores every position reachable from [s] (up to
+ * [limit]); if that set is closed and none of it gets another card home, the remaining moves only
+ * shuffle cards back and forth and the game is lost.
+ */
+fun outlook(rules: Rules, s: GameState, limit: Int = 1500): Outlook {
+    if (rules.isWon(s)) return Outlook.OPEN
+    if (rules.noMoves(s)) return Outlook.NO_MOVES
+    val home = s.homeCount()
+    val seen = HashSet<String>()
+    val queue = ArrayDeque<GameState>()
+    seen += s.canonicalKey()
+    queue += s
+    while (queue.isNotEmpty()) {
+        val cur = queue.removeFirst()
+        val actions: List<Action> = rules.legalMoves(cur) + if (rules.canDeal(cur)) listOf(Action.Deal) else emptyList()
+        for (a in actions) {
+            val next = rules.apply(cur, a)
+            if (next.homeCount() > home || rules.isWon(next)) return Outlook.OPEN
+            if (seen.add(next.canonicalKey())) {
+                if (seen.size > limit) return Outlook.OPEN
+                queue += next
+            }
+        }
+    }
+    return Outlook.NO_PROGRESS
 }
 
 internal fun alternatingRun(cards: List<Card>): Boolean {
@@ -113,8 +153,9 @@ internal fun shuffled(cards: List<Card>, gameNumber: Long): List<Card> {
     return a
 }
 
-fun rulesFor(kind: GameKind, klondikeDraw: Int, spiderSuits: Int): Rules = when (kind) {
+fun rulesFor(kind: GameKind, klondikeDraw: Int, spiderSuits: Int, pyramidDraw: Int): Rules = when (kind) {
     GameKind.FREECELL -> FreeCellRules
     GameKind.KLONDIKE -> KlondikeRules(klondikeDraw)
     GameKind.SPIDER -> SpiderRules(spiderSuits)
+    GameKind.PYRAMID -> PyramidRules(pyramidDraw)
 }

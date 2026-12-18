@@ -6,6 +6,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import industries.axolotl.solitaire.engine.solver.KlondikeSolver
+import industries.axolotl.solitaire.engine.solver.PyramidSolver
+import industries.axolotl.solitaire.engine.solver.SpiderSolver
+import java.io.File
 
 class EngineTest {
 
@@ -144,8 +148,44 @@ class EngineTest {
     }
 
     @Test
+    fun backAndForthIsDetected() {
+        // Every cell full, no empty column; the only move is the red six between the two black sevens.
+        val s = freeCellState(
+            listOf(
+                listOf("AS", "7C"), listOf("AH", "7S", "6H"), listOf("AD", "9C"), listOf("AC", "9S"),
+                listOf("2D", "10C"), listOf("2H", "10S"), listOf("3D", "JC"), listOf("3H", "JS"),
+            ),
+            cells = listOf("KH", "KD", "QH", "QD"),
+        )
+        assertEquals(1, FreeCellRules.legalMoves(s).size)
+        assertEquals(Outlook.NO_PROGRESS, outlook(FreeCellRules, s))
+        assertEquals(Outlook.OPEN, outlook(FreeCellRules, FreeCellRules.deal(1)))
+    }
+
+    @Test
+    fun pyramidPairsAndExposure() {
+        val r = PyramidRules(1)
+        val s = r.deal(5)
+        // Only the bottom row is free at the start.
+        for (i in 0 until 28) assertEquals(i >= 21, r.exposed(s, i))
+        for (a in r.legalMoves(s)) {
+            assertTrue(r.isLegal(s, a))
+            val t = r.apply(s, a)
+            assertEquals(52, t.piles.values.sumOf { it.size })
+        }
+        // Draw then recycle twice; a third recycle is not allowed.
+        var t = s
+        repeat(3) {
+            while (t[PileId(PileType.STOCK)].isNotEmpty()) t = r.apply(t, Action.Deal)
+            if (it < 2) { assertTrue(r.canDeal(t)); t = r.apply(t, Action.Deal) }
+        }
+        assertFalse(r.canDeal(t))
+        assertEquals(t, GameState.decode(t.encode()))
+    }
+
+    @Test
     fun encodeRoundTrips() {
-        for (r in listOf(FreeCellRules, KlondikeRules(1), SpiderRules(2))) {
+        for (r in listOf(FreeCellRules, KlondikeRules(1), SpiderRules(2), PyramidRules(3))) {
             val s = r.deal(123)
             assertEquals(s, GameState.decode(s.encode()))
         }
@@ -155,7 +195,10 @@ class EngineTest {
     @Test
     fun randomPlayKeepsTheDeckIntact() {
         val rnd = java.util.Random(1)
-        val variants = listOf(FreeCellRules, KlondikeRules(1), KlondikeRules(3), SpiderRules(1), SpiderRules(2), SpiderRules(4))
+        val variants = listOf(
+            FreeCellRules, KlondikeRules(1), KlondikeRules(2), KlondikeRules(3), SpiderRules(1), SpiderRules(2), SpiderRules(4),
+            PyramidRules(1), PyramidRules(2), PyramidRules(3),
+        )
         for (rules in variants) {
             repeat(40) { g ->
                 var play = Play.new(rules, g.toLong() + 1)
@@ -186,6 +229,64 @@ class EngineTest {
                     }
                 }
             }
+        }
+    }
+
+    /** The solvers recurse deeply; give them a thread with room to do it. */
+    private fun <T> bigStack(f: () -> T): T {
+        var out: Result<T>? = null
+        val t = Thread(null, { out = runCatching(f) }, "solver", 1L shl 29)
+        t.start(); t.join()
+        return out!!.getOrThrow()
+    }
+
+    private fun replayWins(rules: Rules, n: Long, actions: List<Action>): Boolean {
+        var p = Play.new(rules, n)
+        for (a in actions) p = p.perform(a) ?: return false
+        return p.won
+    }
+
+    private fun shipped(variant: String): List<Long> {
+        val f = listOf("src/main/assets/deals/$variant.txt", "app/src/main/assets/deals/$variant.txt").map(::File).first { it.exists() }
+        return f.readLines().mapNotNull { it.trim().toLongOrNull() }
+    }
+
+    /** The shipped winnable-deal lists must really be winnable: solve a sample and replay it through the rules. */
+    @Test
+    fun shippedDealsAreWinnable() {
+        val variants = listOf(
+            KlondikeRules(1), KlondikeRules(2), KlondikeRules(3), PyramidRules(1), PyramidRules(2), PyramidRules(3),
+            SpiderRules(1), SpiderRules(2),
+        )
+        for (r in variants) {
+            val list = shipped(r.variantKey)
+            assertTrue("${r.variantKey} list too short", list.size >= 100)
+            assertEquals("${r.variantKey} list must be sorted", list.sorted(), list)
+            for (n in list.take(6) + list.takeLast(2)) {
+                val s = r.deal(n)
+                val sol = bigStack {
+                    when (r) {
+                        is KlondikeRules -> KlondikeSolver(r).solve(s)
+                        is PyramidRules -> PyramidSolver(r).solve(s)
+                        is SpiderRules -> SpiderSolver(r).solve(s)
+                        else -> null
+                    }
+                }
+                assertNotNull("${r.variantKey} #$n not solved", sol)
+                assertTrue("${r.variantKey} #$n replay failed", replayWins(r, n, sol!!))
+            }
+        }
+        assertTrue(shipped("spider4").isNotEmpty())
+    }
+
+    @Test
+    fun klondikeSolverFindsKnownWins() {
+        // #12 is a win an earlier undo bug made the solver miss.
+        val r = KlondikeRules(3)
+        for (n in listOf(1L, 7L, 12L)) {
+            val sol = bigStack { KlondikeSolver(r).solve(r.deal(n)) }
+            assertNotNull("draw 3 #$n", sol)
+            assertTrue(replayWins(r, n, sol!!))
         }
     }
 }

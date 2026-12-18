@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,7 +75,9 @@ import industries.axolotl.solitaire.cards.BACKS
 import industries.axolotl.solitaire.cards.DECKS
 import industries.axolotl.solitaire.cards.FELTS
 import industries.axolotl.solitaire.cards.feltById
+import industries.axolotl.solitaire.engine.FreeCellRules
 import industries.axolotl.solitaire.engine.GameKind
+import industries.axolotl.solitaire.engine.Outlook
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -99,18 +102,20 @@ fun SolitaireApp(vm: GameViewModel) {
         ) {
             TopBar(
                 vm = vm,
-                modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+                modifier = Modifier
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    .avoidCutouts(),
                 onDialog = { dialog = it },
             )
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                Board(
-                    vm = vm,
-                    modifier = Modifier.windowInsetsPadding(
-                        WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
-                    ),
-                    onCascadeDone = { cascadeDone = true },
-                )
-                if (vm.stuck && !vm.play.won) {
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                    .avoidCutouts(),
+            ) {
+                Board(vm = vm, onCascadeDone = { cascadeDone = true })
+                if (vm.outlook != Outlook.OPEN && !vm.play.won) {
                     StuckBanner(vm, Modifier.align(Alignment.BottomCenter))
                 }
             }
@@ -218,7 +223,7 @@ private fun StuckBanner(vm: GameViewModel, modifier: Modifier) {
         tonalElevation = 6.dp,
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("No moves left", color = Color.White)
+            Text(if (vm.outlook == Outlook.NO_MOVES) "No moves left" else "Only pointless moves left", color = Color.White)
             Spacer(Modifier.width(12.dp))
             TextButton(onClick = vm::undo) { Text("Undo") }
             TextButton(onClick = { vm.newGame() }) { Text("New game") }
@@ -261,9 +266,18 @@ private fun NumberDialog(vm: GameViewModel, onDismiss: () -> Unit) {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
-                if (vm.play.rules.kind == GameKind.FREECELL) {
-                    Spacer(Modifier.height(8.dp))
+                val rules = remember { vm.rulesForCurrentSettings() }
+                Spacer(Modifier.height(8.dp))
+                if (rules.kind == GameKind.FREECELL) {
                     Text("FreeCell numbers match Windows and Freecell.net deals.", fontSize = 13.sp)
+                }
+                if (valid) {
+                    val note = when (vm.isWinnable(rules, n!!)) {
+                        true -> "Deal #$n can be won."
+                        false -> "Deal #$n cannot be won."
+                        null -> "Deal #$n has not been checked, so it may not be winnable."
+                    }
+                    Text(note, fontSize = 13.sp, color = MaterialTheme.colorScheme.secondary)
                 }
             }
         },
@@ -279,10 +293,14 @@ private fun StatsDialog(vm: GameViewModel, onDismiss: () -> Unit) {
     val variants = listOf(
         "freecell" to "FreeCell",
         "klondike1" to "Klondike, draw 1",
+        "klondike2" to "Klondike, draw 2",
         "klondike3" to "Klondike, draw 3",
         "spider1" to "Spider, 1 suit",
         "spider2" to "Spider, 2 suits",
         "spider4" to "Spider, 4 suits",
+        "pyramid1" to "Pyramid, draw 1",
+        "pyramid2" to "Pyramid, draw 2",
+        "pyramid3" to "Pyramid, draw 3",
     )
     var confirmReset by remember { mutableStateOf(false) }
     val current = vm.play.rules.variantKey
@@ -392,7 +410,7 @@ private fun SettingsDialog(vm: GameViewModel, onDismiss: () -> Unit) {
                 }
                 Section("Klondike")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (n in listOf(1, 3)) {
+                    for (n in listOf(1, 2, 3)) {
                         FilterChip(selected = s.klondikeDraw == n, onClick = { set(s.copy(klondikeDraw = n)) }, label = { Text("Draw $n") })
                     }
                 }
@@ -406,8 +424,14 @@ private fun SettingsDialog(vm: GameViewModel, onDismiss: () -> Unit) {
                         )
                     }
                 }
+                Section("Pyramid")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (n in listOf(1, 2, 3)) {
+                        FilterChip(selected = s.pyramidDraw == n, onClick = { set(s.copy(pyramidDraw = n)) }, label = { Text("Draw $n") })
+                    }
+                }
                 Text(
-                    "Draw and suit changes apply from your next deal.",
+                    "Three passes through the stock. Draw and suit changes apply from your next deal.",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                 )
                 Section("Play")
@@ -415,6 +439,12 @@ private fun SettingsDialog(vm: GameViewModel, onDismiss: () -> Unit) {
                     set(s.copy(autoplay = it))
                 }
                 SwitchRow("Show moves and time", null, s.showStatus) { set(s.copy(showStatus = it)) }
+                Section("Win animation")
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((id, name) in listOf("random" to "Surprise me", "classic" to "Bouncing cards", "fireworks" to "Fireworks", "spiral" to "Card spiral", "confetti" to "Confetti")) {
+                        FilterChip(selected = s.winAnimation == id, onClick = { set(s.copy(winAnimation = id)) }, label = { Text(name) })
+                    }
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
